@@ -1,4 +1,4 @@
-name: Package Drift v1
+name: Package Drift v2
 on:
   workflow_dispatch:
 permissions:
@@ -13,31 +13,31 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: Drift-windows-latest
-          run-id: 47171929881
+          run-id: 47186801055
           github-token: ${{ secrets.GITHUB_TOKEN }}
           path: downloaded
-      - name: Create drift-v1.zip
+      - name: Create drift-v2.zip
         run: |
           ls -R downloaded
           mkdir -p pkg
-          if [ -d "downloaded/Drift v1.vst3" ]; then
-            mv "downloaded/Drift v1.vst3" pkg/
+          if [ -d "downloaded/Drift v2.vst3" ]; then
+            mv "downloaded/Drift v2.vst3" pkg/
           else
-            mkdir "pkg/Drift v1.vst3"
-            mv downloaded/* "pkg/Drift v1.vst3"/
+            mkdir "pkg/Drift v2.vst3"
+            mv downloaded/* "pkg/Drift v2.vst3"/
           fi
           cp "Install Drift.bat" pkg/
           cd pkg
-          zip -r ../drift-v1.zip "Drift v1.vst3" "Install Drift.bat"
+          zip -r ../drift-v2.zip "Drift v2.vst3" "Install Drift.bat"
           cd ..
-          unzip -l drift-v1.zip
-          ls -l drift-v1.zip
-      - name: Upload drift-v1.zip
+          unzip -l drift-v2.zip
+          ls -l drift-v2.zip
+      - name: Upload drift-v2.zip
         uses: actions/upload-artifact@v4
         with:
-          name: drift-v1-zip
-          path: drift-v1.zip
-      - name: Create release v1
+          name: drift-v2-zip
+          path: drift-v2.zip
+      - name: Create release v2
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create v1 drift-v1.zip --title "Drift v1" --notes "Drift v1 - Windows VST3 build. Unzip drift-v1.zip and run Install Drift.bat to install the plugin."
+        run: gh release create v2 drift-v2.zip --title "Drift v2" --notes "Drift v2 - Windows VST3 build. Unzip drift-v2.zip and run Install Drift.bat to install the plugin."
