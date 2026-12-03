@@ -1,0 +1,39 @@
+name: Package Drift v1
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download VST3 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Drift-windows-latest
+          run-id: 47171929881
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: downloaded
+      - name: Create drift-v1.zip
+        run: |
+          ls -R downloaded
+          mkdir -p pkg
+          if [ -d "downloaded/Drift v1.vst3" ]; then
+            mv "downloaded/Drift v1.vst3" pkg/
+          else
+            mkdir "pkg/Drift v1.vst3"
+            mv downloaded/* "pkg/Drift v1.vst3"/
+          fi
+          cp "Install Drift.bat" pkg/
+          cd pkg
+          zip -r ../drift-v1.zip "Drift v1.vst3" "Install Drift.bat"
+          cd ..
+          unzip -l drift-v1.zip
+          ls -l drift-v1.zip
+      - name: Upload drift-v1.zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: drift-v1-zip
+          path: drift-v1.zip
