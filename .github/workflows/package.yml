@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
 permissions:
   actions: read
-  contents: read
+  contents: write
 jobs:
   package:
     runs-on: ubuntu-latest
@@ -37,3 +37,7 @@ jobs:
         with:
           name: drift-v1-zip
           path: drift-v1.zip
+      - name: Create release v1
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create v1 drift-v1.zip --title "Drift v1" --notes "Drift v1 - Windows VST3 build. Unzip drift-v1.zip and run Install Drift.bat to install the plugin."
