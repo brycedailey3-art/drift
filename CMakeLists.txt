@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(Drift VERSION 2.0.0)
+project(Drift VERSION 3.0.0)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -16,7 +16,7 @@ juce_add_plugin(Drift
     PLUGIN_MANUFACTURER_CODE j500
     PLUGIN_CODE Drf1
     FORMATS VST3
-    PRODUCT_NAME "Drift v2"
+    PRODUCT_NAME "Drift v3"
     IS_SYNTH FALSE
     NEEDS_MIDI_INPUT FALSE
     NEEDS_MIDI_OUTPUT FALSE)

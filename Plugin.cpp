@@ -1,21 +1,23 @@
-// Drift v2 — one-knob VST3 effect by j5002.
+// Drift v3 — one-knob VST3 effect by j5002.
 //
 // One parameter, `Amount` (0.0 - 1.0, default 0.0).
-// Left = dry signal. Turn right = more effect: per-note filter envelope
-// + vibrato + flutter, all growing with the knob.
+// Left = dry signal. Turn right = more effect: vibrato + flutter +
+// slight echo, all growing with the knob.
 //
-// v2 adds a tempo-synced 16-step sequencer (one bar, one 16th per step).
-// When SEQ is on, the current step's value IS the knob: higher step =
-// more effect. When SEQ is off, the manual knob drives the effect as in v1.
-// Dragging the big knob while SEQ is on flattens all 16 steps to that value.
+// v3 removes the v1/v2 per-note filter envelope. v3 adds per-module
+// on/off switches (SEQ / VIB / FLU / ECHO), an advanced panel that stays
+// hidden on open (PARAMS button shows/hides it) with one slider per
+// module (vibrato rate, flutter rate, echo time) plus grid rate/steps
+// and 10 vibrato presets (rate choices). Echo is slight only: fixed low
+// mix and feedback, its slider sets the time.
 //
 // DSP chain (wet path, per sample):
-//   dry -> envelope-driven lowpass (StateVariableTPTFilter) -> modulated
-//   delay line (vibrato sine LFO + smoothed-random flutter) -> amplitude
-//   flutter -> wet/dry mix by Amount.
+//   dry -> modulated delay line (vibrato sine LFO + smoothed-random
+//   flutter) -> amplitude flutter -> slight echo -> wet/dry mix by Amount.
 // At Amount 0 the mix is exactly dry (hard bypass, bit-exact).
-// Stereo shares one envelope follower and one LFO phase (stable image).
+// Stereo shares one LFO phase (stable image).
 // Honest latency: up to ~8 ms of delay line, reported via setLatencySamples.
+// Echo tail: ~0.5 s, reported via getTailLengthSeconds.
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_dsp/juce_dsp.h>
@@ -26,21 +28,22 @@
 
 namespace
 {
-constexpr float kBaseCutoffHz   = 500.0f;
-constexpr float kEnvelopeHz     = 7500.0f; // added at full Amount, full-scale input
-constexpr float kBaseResonance  = 0.7f;
 constexpr float kBaseDelayMs    = 6.0f;
 constexpr float kVibratoDepthMs = 1.8f;   // at full Amount
 constexpr float kFlutterDepthMs = 0.7f;   // at full Amount
-constexpr float kVibratoRateHz  = 5.2f;
-constexpr float kFlutterRateHz  = 10.0f;  // smoothed-random lowpass corner
+constexpr float kVibratoRateHz  = 5.2f;   // default
+constexpr float kFlutterRateHz  = 10.0f;  // default, smoothed-random lowpass corner
 constexpr float kAmpFlutter     = 0.03f;  // +/-3% at full Amount
 constexpr float kLatencyMs      = 8.0f;   // max delay line length, reported honestly
+constexpr float kEchoMix        = 0.12f;  // slight only, fixed
+constexpr float kEchoFeedback   = 0.25f;  // fixed
 constexpr float kTwoPi          = 6.283185307179586f;
 constexpr int   kNumSteps       = 16;
 constexpr float kDefaultSteps[kNumSteps] =
     { 1.0f, 0.0f, 0.5f, 0.0f, 0.75f, 0.0f, 1.0f, 0.25f,
       0.5f, 0.0f, 0.75f, 0.0f, 1.0f, 0.5f, 0.0f, 0.25f };
+constexpr float kVibPresets[10] =
+    { 0.5f, 1.0f, 2.0f, 3.0f, 4.0f, 5.2f, 6.0f, 7.0f, 8.5f, 10.0f };
 } // namespace
 
 class DriftProcessor : public juce::AudioProcessor
@@ -58,12 +61,19 @@ public:
         stepCount = apvts.getRawParameterValue ("stepcount");
         for (int i = 0; i < kNumSteps; ++i)
             steps[i] = apvts.getRawParameterValue ("step" + juce::String (i));
+        vibOn   = apvts.getRawParameterValue ("vibon");
+        fluOn   = apvts.getRawParameterValue ("fluon");
+        echoOn  = apvts.getRawParameterValue ("echoon");
+        vibRate = apvts.getRawParameterValue ("vibrate");
+        fluRate = apvts.getRawParameterValue ("flurate");
+        echoTime = apvts.getRawParameterValue ("echotime");
     }
 
     // --- Sequencer state for the editor (atomics: audio thread writes, UI reads).
     int   getCurrentStep()    const { return currentStep.load(); }
     float getEffectiveAmount() const { return effectiveAmount.load(); }
     bool  isSeqOn()           const { return seqOn != nullptr && seqOn->load() > 0.5f; }
+    float getVibRate()        const { return vibRate != nullptr ? vibRate->load() : kVibratoRateHz; }
     // Step length in beats: 1/4 = 1 beat, 1/8 = 0.5, 1/16 = 0.25, 1/32 = 0.125.
     double getStepBeats() const
     {
@@ -92,16 +102,9 @@ public:
     void prepareToPlay (double sampleRate, int samplesPerBlock) override
     {
         sr = (float) sampleRate;
+        juce::ignoreUnused (samplesPerBlock);
 
-        juce::dsp::ProcessSpec spec { sampleRate,
-                                      (juce::uint32) samplesPerBlock,
-                                      (juce::uint32) getTotalNumOutputChannels() };
-        filter.prepare (spec);
-        filter.setType (juce::dsp::StateVariableTPTFilterType::lowpass);
-        filter.setCutoffFrequency (kBaseCutoffHz);
-        filter.setResonance (kBaseResonance);
-
-        // Delay line: base 6 ms + vibrato 1.8 ms + flutter 0.7 ms, plus margin.
+        // Modulation delay line: base 6 ms + vibrato 1.8 ms + flutter 0.7 ms, plus margin.
         delaySize = (int) std::ceil (sampleRate * 0.02) + 4;
         for (auto& line : delayLines)
         {
@@ -109,16 +112,20 @@ public:
         }
         writePos = 0;
 
+        // Echo line: max 400 ms time + margin.
+        echoSize = (int) std::ceil (sampleRate * 0.5) + 4;
+        for (auto& line : echoLines)
+        {
+            line.assign ((size_t) echoSize, 0.0f);
+        }
+        echoWritePos = 0;
+
         smoothedAmount.reset (sampleRate, 0.02);
         smoothedAmount.setCurrentAndTargetValue (getEffectiveAmountNow (0));
 
-        envelope = 0.0f;
-        attackCoeff  = 1.0f - std::exp (-1.0f / (sr * 0.002f));
-        releaseCoeff = 1.0f - std::exp (-1.0f / (sr * 0.180f));
         lfoPhase = 0.0f;
-        lfoStep = kTwoPi * kVibratoRateHz / sr;
         flutterState = 0.0f;
-        flutterAlpha = 1.0f - std::exp (-kTwoPi * kFlutterRateHz / sr);
+        random = juce::Random();
 
         fallbackBeats = 0.0;
         currentStep.store (0);
@@ -155,6 +162,16 @@ public:
         effectiveAmount.store (effective);
         smoothedAmount.setTargetValue (effective);
 
+        // --- Module switches + rates, read once per block.
+        const bool vibOnNow  = vibOn  != nullptr && vibOn->load()  > 0.5f;
+        const bool fluOnNow  = fluOn  != nullptr && fluOn->load()  > 0.5f;
+        const bool echoOnNow = echoOn != nullptr && echoOn->load() > 0.5f;
+        const float lfoStep = kTwoPi * (vibRate != nullptr ? vibRate->load() : kVibratoRateHz) / sr;
+        const float flutterAlpha = 1.0f - std::exp (-kTwoPi
+            * (fluRate != nullptr ? fluRate->load() : kFlutterRateHz) / sr);
+        const float echoSamples = juce::jlimit (1.0f, (float) (echoSize - 2),
+            (echoTime != nullptr ? echoTime->load() : 150.0f) * sr / 1000.0f);
+
         float* outL = buffer.getWritePointer (0);
         float* outR = numChannels > 1 ? buffer.getWritePointer (1) : nullptr;
 
@@ -164,62 +181,64 @@ public:
             const float dryR = outR != nullptr ? outR[i] : dryL;
             const float amt  = smoothedAmount.getNextValue();
 
-            // --- Envelope follower: rectified mono sum, fast attack, slow release.
-            const float rect = std::fabs ((dryL + dryR) * 0.5f);
-            const float coeff = rect > envelope ? attackCoeff : releaseCoeff;
-            envelope += coeff * (rect - envelope);
-
-            // --- Filter cutoff/resonance follow the envelope and the knob.
-            const float cutoff = juce::jlimit (100.0f, 20000.0f,
-                                               kBaseCutoffHz + envelope * amt * kEnvelopeHz);
-            filter.setCutoffFrequency (cutoff);
-            filter.setResonance (kBaseResonance + amt * 0.5f);
-
             // --- Vibrato (regular sine LFO) + flutter (smoothed random noise).
-            const float vibrato = std::sin (lfoPhase) * kVibratoDepthMs * amt;
+            const float vibrato = vibOnNow ? std::sin (lfoPhase) * kVibratoDepthMs * amt : 0.0f;
             lfoPhase += lfoStep;
             if (lfoPhase >= kTwoPi)
                 lfoPhase -= kTwoPi;
 
-            const float noiseTarget = random.nextFloat() * 2.0f - 1.0f;
-            flutterState += flutterAlpha * (noiseTarget - flutterState);
-            const float flutterMs = flutterState * kFlutterDepthMs * amt;
-            const float ampFlutter = 1.0f + flutterState * kAmpFlutter * amt;
+            float flutterMs = 0.0f;
+            float ampFlutter = 1.0f;
+            if (fluOnNow)
+            {
+                const float noiseTarget = random.nextFloat() * 2.0f - 1.0f;
+                flutterState += flutterAlpha * (noiseTarget - flutterState);
+                flutterMs = flutterState * kFlutterDepthMs * amt;
+                ampFlutter = 1.0f + flutterState * kAmpFlutter * amt;
+            }
 
             const float delayMs = kBaseDelayMs + vibrato + flutterMs;
             const float delaySamples = juce::jlimit (0.0f, (float) (delaySize - 2),
                                                      delayMs * sr / 1000.0f);
 
-            // --- Per channel: filter -> delay line -> mix.
+            // --- Per channel: modulated delay -> slight echo -> mix.
             // Channel 0
             {
-                const float filtered = filter.processSample (0, dryL);
-                delayLines[0][(size_t) writePos] = filtered;
-                const float wet = readDelay (0, delaySamples) * ampFlutter;
+                delayLines[0][(size_t) writePos] = dryL;
+                const float wetMod = readLine (delayLines[0], delaySize, writePos, delaySamples)
+                                     * ampFlutter;
+                const float echoOut = readLine (echoLines[0], echoSize, echoWritePos, echoSamples);
+                echoLines[0][(size_t) echoWritePos] = wetMod + kEchoFeedback * echoOut;
+                const float wet = wetMod + (echoOnNow ? echoOut * kEchoMix : 0.0f);
                 outL[i] = dryL * (1.0f - amt) + wet * amt;
             }
 
-            // Channel 1 (same follower, same LFO phase, same flutter)
+            // Channel 1 (same LFO phase, same flutter)
             if (outR != nullptr)
             {
-                const float filtered = filter.processSample (1, dryR);
-                delayLines[1][(size_t) writePos] = filtered;
-                const float wet = readDelay (1, delaySamples) * ampFlutter;
+                delayLines[1][(size_t) writePos] = dryR;
+                const float wetMod = readLine (delayLines[1], delaySize, writePos, delaySamples)
+                                     * ampFlutter;
+                const float echoOut = readLine (echoLines[1], echoSize, echoWritePos, echoSamples);
+                echoLines[1][(size_t) echoWritePos] = wetMod + kEchoFeedback * echoOut;
+                const float wet = wetMod + (echoOnNow ? echoOut * kEchoMix : 0.0f);
                 outR[i] = dryR * (1.0f - amt) + wet * amt;
             }
 
             if (++writePos >= delaySize)
                 writePos = 0;
+            if (++echoWritePos >= echoSize)
+                echoWritePos = 0;
         }
     }
 
     bool hasEditor() const override { return true; }
     juce::AudioProcessorEditor* createEditor() override;
 
-    const juce::String getName() const override { return "Drift v2"; }
+    const juce::String getName() const override { return "Drift v3"; }
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
-    double getTailLengthSeconds() const override { return 0.0; }
+    double getTailLengthSeconds() const override { return 0.5; }
 
     int getNumPrograms() override { return 1; }
     int getCurrentProgram() override { return 0; }
@@ -264,6 +283,23 @@ private:
                 "Step " + juce::String (i + 1),
                 juce::NormalisableRange<float> (0.0f, 1.0f), kDefaultSteps[i]));
         }
+        // v3 module switches (all on by default).
+        layout.add (std::make_unique<juce::AudioParameterBool> (
+            juce::ParameterID { "vibon", 1 }, "Vib", true));
+        layout.add (std::make_unique<juce::AudioParameterBool> (
+            juce::ParameterID { "fluon", 1 }, "Flu", true));
+        layout.add (std::make_unique<juce::AudioParameterBool> (
+            juce::ParameterID { "echoon", 1 }, "Echo", true));
+        // v3 advanced sliders: one per module.
+        layout.add (std::make_unique<juce::AudioParameterFloat> (
+            juce::ParameterID { "vibrate", 1 }, "Vib Rate",
+            juce::NormalisableRange<float> (0.5f, 10.0f, 0.1f), kVibratoRateHz));
+        layout.add (std::make_unique<juce::AudioParameterFloat> (
+            juce::ParameterID { "flurate", 1 }, "Flu Rate",
+            juce::NormalisableRange<float> (2.0f, 20.0f, 0.1f), kFlutterRateHz));
+        layout.add (std::make_unique<juce::AudioParameterFloat> (
+            juce::ParameterID { "echotime", 1 }, "Echo Time",
+            juce::NormalisableRange<float> (50.0f, 400.0f, 1.0f), 150.0f));
         return layout;
     }
 
@@ -318,16 +354,15 @@ private:
     }
 
     // Linear-interpolated read from one delay line, `delaySamples` behind writePos.
-    float readDelay (int channel, float delaySamples) const
+    static float readLine (const std::vector<float>& line, int size, int writePos, float delaySamples)
     {
         float readPos = (float) writePos - delaySamples;
         while (readPos < 0.0f)
-            readPos += (float) delaySize;
+            readPos += (float) size;
 
         const int i0 = (int) readPos;
-        const int i1 = i0 + 1 < delaySize ? i0 + 1 : 0;
+        const int i1 = i0 + 1 < size ? i0 + 1 : 0;
         const float frac = readPos - (float) i0;
-        const auto& line = delayLines[(size_t) channel];
         return line[(size_t) i0] * (1.0f - frac) + line[(size_t) i1] * frac;
     }
 
@@ -336,34 +371,40 @@ private:
     std::atomic<float>* stepValue = nullptr;
     std::atomic<float>* stepCount = nullptr;
     std::array<std::atomic<float>*, kNumSteps> steps {};
+    std::atomic<float>* vibOn = nullptr;
+    std::atomic<float>* fluOn = nullptr;
+    std::atomic<float>* echoOn = nullptr;
+    std::atomic<float>* vibRate = nullptr;
+    std::atomic<float>* fluRate = nullptr;
+    std::atomic<float>* echoTime = nullptr;
     std::atomic<int> currentStep { 0 };
     std::atomic<float> effectiveAmount { 0.0f };
     double lastBpm = 120.0;
     double fallbackBeats = 0.0;
 
-    juce::dsp::StateVariableTPTFilter<float> filter;
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smoothedAmount;
 
     float sr = 44100.0f;
     std::array<std::vector<float>, 2> delayLines;
     int delaySize = 0;
     int writePos = 0;
+    std::array<std::vector<float>, 2> echoLines;
+    int echoSize = 0;
+    int echoWritePos = 0;
 
-    float envelope = 0.0f;
-    float attackCoeff = 0.0f;
-    float releaseCoeff = 0.0f;
     float lfoPhase = 0.0f;
-    float lfoStep = 0.0f;
     float flutterState = 0.0f;
-    float flutterAlpha = 0.0f;
     juce::Random random;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (DriftProcessor)
 };
 
 //==============================================================================
-// Editor: one huge knob on top, 16-step grid below, SEQ toggle + RATE + STEPS.
-// Dark, 3 grays + 1 accent. Labels that earn their place only.
+// Editor: one huge knob on top, 16-step grid below, SEQ / VIB / FLU / ECHO
+// toggles + PARAMS button. The advanced panel (one slider per module,
+// grid rate/steps, 10 vibrato presets) stays hidden on open; PARAMS
+// shows/hides it and grows the window. Dark, 3 grays + 1 accent.
+// Labels that earn their place only.
 // setSize() is called LAST in the constructor (Boom808 no-UI lesson:
 // setSize fires resized() at once, so every child must exist first).
 
@@ -548,6 +589,7 @@ public:
 
         addAndMakeVisible (grid);
 
+        // --- Face row: one on/off per module + PARAMS.
         seqButton.setButtonText ("SEQ");
         seqButton.setClickingTogglesState (true);
         seqButton.setLookAndFeel (&lookAndFeel);
@@ -555,11 +597,69 @@ public:
         seqAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (
             processor.apvts, "seqon", seqButton);
 
+        vibButton.setButtonText ("VIB");
+        vibButton.setClickingTogglesState (true);
+        vibButton.setLookAndFeel (&lookAndFeel);
+        addAndMakeVisible (vibButton);
+        vibAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (
+            processor.apvts, "vibon", vibButton);
+
+        fluButton.setButtonText ("FLU");
+        fluButton.setClickingTogglesState (true);
+        fluButton.setLookAndFeel (&lookAndFeel);
+        addAndMakeVisible (fluButton);
+        fluAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (
+            processor.apvts, "fluon", fluButton);
+
+        echoButton.setButtonText ("ECHO");
+        echoButton.setClickingTogglesState (true);
+        echoButton.setLookAndFeel (&lookAndFeel);
+        addAndMakeVisible (echoButton);
+        echoAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (
+            processor.apvts, "echoon", echoButton);
+
+        paramsButton.setButtonText ("PARAMS");
+        paramsButton.setClickingTogglesState (true);
+        paramsButton.setLookAndFeel (&lookAndFeel);
+        addAndMakeVisible (paramsButton);
+        paramsButton.onClick = [this] { togglePanel(); };
+
+        // --- Advanced panel: hidden on open (addChildComponent, no show).
+        // One slider per module.
+        setupPanelSlider (vibRateSlider, vibRateLabel, "VIB RATE", "vibrate", " Hz",
+                          vibRateAttachment);
+        setupPanelSlider (fluRateSlider, fluRateLabel, "FLU RATE", "flurate", " Hz",
+                          fluRateAttachment);
+        setupPanelSlider (echoTimeSlider, echoTimeLabel, "ECHO TIME", "echotime", " ms",
+                          echoTimeAttachment);
+
+        presetsLabel.setText ("VIBRATO PRESETS", juce::dontSendNotification);
+        presetsLabel.setFont (juce::Font (16.0f, juce::Font::bold));
+        presetsLabel.setColour (juce::Label::textColourId, juce::Colour (0xffe8e8e8));
+        presetsLabel.setJustificationType (juce::Justification::left);
+        addChildComponent (presetsLabel);
+
+        for (int i = 0; i < 10; ++i)
+        {
+            presetButtons[i].setButtonText (juce::String (kVibPresets[i], 1));
+            presetButtons[i].setLookAndFeel (&lookAndFeel);
+            presetButtons[i].onClick = [this, i]
+            {
+                // A preset pick sets the vibrato rate and turns VIB on,
+                // so the pick is audible at once.
+                if (auto* param = processor.apvts.getParameter ("vibrate"))
+                    param->setValueNotifyingHost ((kVibPresets[i] - 0.5f) / 9.5f);
+                if (auto* on = processor.apvts.getParameter ("vibon"))
+                    on->setValueNotifyingHost (1.0f);
+            };
+            addChildComponent (presetButtons[i]);
+        }
+
         rateLabel.setText ("RATE", juce::dontSendNotification);
         rateLabel.setFont (juce::Font (16.0f, juce::Font::bold));
         rateLabel.setColour (juce::Label::textColourId, juce::Colour (0xffe8e8e8));
         rateLabel.setJustificationType (juce::Justification::centred);
-        addAndMakeVisible (rateLabel);
+        addChildComponent (rateLabel);
 
         static const char* rateNames[4] = { "1/4", "1/8", "1/16", "1/32" };
         for (int i = 0; i < 4; ++i)
@@ -573,14 +673,14 @@ public:
                 if (auto* param = processor.apvts.getParameter ("stepvalue"))
                     param->setValueNotifyingHost ((float) i / 3.0f);
             };
-            addAndMakeVisible (rateButtons[i]);
+            addChildComponent (rateButtons[i]);
         }
 
         stepsLabel.setText ("STEPS", juce::dontSendNotification);
         stepsLabel.setFont (juce::Font (16.0f, juce::Font::bold));
         stepsLabel.setColour (juce::Label::textColourId, juce::Colour (0xffe8e8e8));
         stepsLabel.setJustificationType (juce::Justification::centred);
-        addAndMakeVisible (stepsLabel);
+        addChildComponent (stepsLabel);
 
         for (int i = 0; i < 2; ++i)
         {
@@ -592,7 +692,7 @@ public:
                 if (auto* param = processor.apvts.getParameter ("stepcount"))
                     param->setValueNotifyingHost ((float) i);
             };
-            addAndMakeVisible (stepsButtons[i]);
+            addChildComponent (stepsButtons[i]);
         }
 
         updateValueLabel();
@@ -608,9 +708,15 @@ public:
         if (knob != nullptr)
             knob->setLookAndFeel (nullptr);
         seqButton.setLookAndFeel (nullptr);
+        vibButton.setLookAndFeel (nullptr);
+        fluButton.setLookAndFeel (nullptr);
+        echoButton.setLookAndFeel (nullptr);
+        paramsButton.setLookAndFeel (nullptr);
         for (auto& b : rateButtons)
             b.setLookAndFeel (nullptr);
         for (auto& b : stepsButtons)
+            b.setLookAndFeel (nullptr);
+        for (auto& b : presetButtons)
             b.setLookAndFeel (nullptr);
         setLookAndFeel (nullptr);
     }
@@ -628,15 +734,77 @@ public:
             knob->setBounds (90, 58, 240, 240);
         grid.setBounds (20, 352, getWidth() - 40, 220);
         seqButton.setBounds (20, 592, 64, 36);
-        rateLabel.setBounds (88, 592, 44, 36);
+        vibButton.setBounds (88, 592, 64, 36);
+        fluButton.setBounds (156, 592, 64, 36);
+        echoButton.setBounds (224, 592, 64, 36);
+        paramsButton.setBounds (292, 592, 108, 36);
+
+        // Advanced panel (invisible until PARAMS opens it).
+        vibRateLabel.setBounds (20, 648, 90, 28);
+        vibRateSlider.setBounds (118, 644, 282, 36);
+        fluRateLabel.setBounds (20, 700, 90, 28);
+        fluRateSlider.setBounds (118, 696, 282, 36);
+        echoTimeLabel.setBounds (20, 752, 90, 28);
+        echoTimeSlider.setBounds (118, 748, 282, 36);
+        presetsLabel.setBounds (20, 792, 200, 20);
+        for (int i = 0; i < 10; ++i)
+        {
+            const int row = i < 5 ? 0 : 1;
+            const int col = i % 5;
+            presetButtons[i].setBounds (20 + col * 76, 818 + row * 38, 72, 32);
+        }
+        rateLabel.setBounds (20, 896, 44, 36);
         for (int i = 0; i < 4; ++i)
-            rateButtons[i].setBounds (136 + i * 42, 592, 40, 36);
-        stepsLabel.setBounds (306, 592, 48, 36);
+            rateButtons[i].setBounds (68 + i * 42, 896, 40, 36);
+        stepsLabel.setBounds (244, 896, 48, 36);
         for (int i = 0; i < 2; ++i)
-            stepsButtons[i].setBounds (356 + i * 30, 592, 28, 36);
+            stepsButtons[i].setBounds (296 + i * 30, 896, 28, 36);
     }
 
 private:
+    void togglePanel()
+    {
+        paramsVisible = ! paramsVisible;
+        vibRateLabel.setVisible (paramsVisible);
+        vibRateSlider.setVisible (paramsVisible);
+        fluRateLabel.setVisible (paramsVisible);
+        fluRateSlider.setVisible (paramsVisible);
+        echoTimeLabel.setVisible (paramsVisible);
+        echoTimeSlider.setVisible (paramsVisible);
+        presetsLabel.setVisible (paramsVisible);
+        for (auto& b : presetButtons)
+            b.setVisible (paramsVisible);
+        rateLabel.setVisible (paramsVisible);
+        for (auto& b : rateButtons)
+            b.setVisible (paramsVisible);
+        stepsLabel.setVisible (paramsVisible);
+        for (auto& b : stepsButtons)
+            b.setVisible (paramsVisible);
+        setSize (420, paramsVisible ? 950 : 700);
+    }
+
+    void setupPanelSlider (juce::Slider& slider, juce::Label& label,
+                           const char* labelText, const char* paramID, const char* suffix,
+                           std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment>& attachment)
+    {
+        label.setText (labelText, juce::dontSendNotification);
+        label.setFont (juce::Font (16.0f, juce::Font::bold));
+        label.setColour (juce::Label::textColourId, juce::Colour (0xffe8e8e8));
+        label.setJustificationType (juce::Justification::left);
+        addChildComponent (label);
+
+        slider.setSliderStyle (juce::Slider::LinearHorizontal);
+        slider.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
+        slider.setPopupDisplayEnabled (true, true, this);
+        slider.setTextValueSuffix (suffix);
+        slider.setColour (juce::Slider::trackColourId, juce::Colour (0xff3a3a3a));
+        slider.setColour (juce::Slider::thumbColourId, juce::Colour (DriftLookAndFeel::kAccent));
+        slider.setColour (juce::Slider::backgroundColourId, juce::Colour (0xff161616));
+        addChildComponent (slider);
+        attachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (
+            processor.apvts, paramID, slider);
+    }
+
     void timerCallback() override
     {
         // Live follow: knob + % follow the effective Amount; grid repaints
@@ -646,13 +814,17 @@ private:
             knob->setValue (processor.getEffectiveAmount(), juce::dontSendNotification);
         updateValueLabel();
         grid.repaint();
-        // RATE / STEPS segmented controls follow their parameters.
+        // RATE / STEPS / PRESET segmented controls follow their parameters.
         const int rateIdx = processor.getStepValueIndex();
         for (int i = 0; i < 4; ++i)
             rateButtons[i].setToggleState (i == rateIdx, juce::dontSendNotification);
         const int stepsIdx = processor.getStepCountIndex();
         for (int i = 0; i < 2; ++i)
             stepsButtons[i].setToggleState (i == stepsIdx, juce::dontSendNotification);
+        const float vibRateNow = processor.getVibRate();
+        for (int i = 0; i < 10; ++i)
+            presetButtons[i].setToggleState (std::fabs (vibRateNow - kVibPresets[i]) < 0.05f,
+                                             juce::dontSendNotification);
     }
 
     void updateValueLabel()
@@ -664,13 +836,23 @@ private:
     DriftProcessor& processor;
     DriftLookAndFeel lookAndFeel; // declared first: destroyed last
     juce::Label nameLabel, valueLabel, rateLabel, stepsLabel;
+    juce::Label vibRateLabel, fluRateLabel, echoTimeLabel, presetsLabel;
     std::unique_ptr<juce::Slider> knob;
     StepGrid grid;
-    juce::TextButton seqButton;
+    juce::TextButton seqButton, vibButton, fluButton, echoButton, paramsButton;
     std::array<juce::TextButton, 4> rateButtons;
     std::array<juce::TextButton, 2> stepsButtons;
+    std::array<juce::TextButton, 10> presetButtons;
+    juce::Slider vibRateSlider, fluRateSlider, echoTimeSlider;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> seqAttachment;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> vibAttachment;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> fluAttachment;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> echoAttachment;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> vibRateAttachment;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> fluRateAttachment;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> echoTimeAttachment;
     bool draggingKnob = false;
+    bool paramsVisible = false;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (DriftEditor)
 };
